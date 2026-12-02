@@ -1,0 +1,12 @@
+fastapi
+uvicorn
+sqlalchemy[asyncio]>=2.0
+greenlet
+aiosqlite
+asyncpg
+pydantic>=2.0
+pydantic-settings
+httpx
+matplotlib
+pytest
+pytest-asyncio
