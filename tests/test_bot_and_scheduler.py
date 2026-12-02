@@ -86,6 +86,90 @@ async def test_bot_commands(factory, monkeypatch):
         assert len((await s.execute(select(WeightLog))).scalars().all()) == 1
 
 
+async def test_weight_status_no_args(factory, monkeypatch):
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "")
+    monkeypatch.setattr(settings, "ALLOWED_TELEGRAM_CHAT_IDS", "")
+    bot = FakeBot(factory)
+    await bot.handle_update(upd("/weight"))
+    msg = bot.messages[-1]
+    assert "Usage" not in msg and "66.0kg" in msg and "55.0kg" in msg
+    assert "7-day moving average" in msg and "11.0kg to go" in msg
+    await bot.handle_update(upd("/weight 65.5"))
+    await bot.handle_update(upd("/weight 65.0"))
+    await bot.handle_update(upd("/weight"))
+    msg = bot.messages[-1]
+    assert "Current: 65.0kg" in msg and "Start: 66.0kg" in msg and "Goal: 55.0kg" in msg
+    assert "10.0kg to go" in msg and "7-day moving average: 65.25kg" in msg
+    assert ": 65.5kg" in msg and ": 65.0kg" in msg
+
+
+async def test_meals_and_undo(factory, monkeypatch):
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "")
+    monkeypatch.setattr(settings, "ALLOWED_TELEGRAM_CHAT_IDS", "")
+    bot = FakeBot(factory)
+    await bot.handle_update(upd("/meals"))
+    assert "No meals logged today yet" in bot.messages[-1]
+    await bot.handle_update(upd("/undo"))
+    assert bot.messages[-1] == "No meals logged today to undo."
+
+    await bot.handle_update(upd(photo=True, caption="chicken rice"))
+    await bot.handle_update(upd(photo=True, caption="laksa"))
+    await bot.handle_update(upd("/meals"))
+    msg = bot.messages[-1]
+    assert "1. Hainanese chicken rice" in msg and "2. Laksa" in msg
+    assert "1190" in msg and "P 28" in msg
+
+    await bot.handle_update(upd("/undo"))
+    msg = bot.messages[-1]
+    assert msg.startswith("Removed last meal: Laksa (590 kcal). Remaining today:")
+    async with factory() as s:
+        meals = (await s.execute(select(MealLog))).scalars().all()
+        assert [m.description for m in meals] == ["Hainanese chicken rice"]
+        summ = (await s.execute(select(DailySummary))).scalars().one()
+        assert summ.total_calories_in == 600
+
+
+async def test_natural_language(factory, monkeypatch):
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "")
+    monkeypatch.setattr(settings, "ALLOWED_TELEGRAM_CHAT_IDS", "")
+    bot = FakeBot(factory)
+
+    await bot.handle_update(upd("Tell me my current weight"))
+    assert "Current: 66.0kg" in bot.messages[-1] and "Goal: 55.0kg" in bot.messages[-1]
+
+    await bot.handle_update(upd("My weight is 65.5kg"))
+    assert "Logged 65.5kg" in bot.messages[-1]
+
+    await bot.handle_update(upd("I ate chicken rice"))
+    msg = bot.messages[-1]
+    assert "🍽" in msg and "600 kcal" in msg and "Remaining today" in msg
+
+    await bot.handle_update(upd("What should I eat tonight?"))
+    msg = bot.messages[-1]
+    assert "600" in msg and "65.5kg" in msg and "55.0kg" in msg and "💡" in msg
+
+    async with factory() as s:
+        assert len((await s.execute(select(MealLog))).scalars().all()) == 1
+        assert len((await s.execute(select(WeightLog))).scalars().all()) == 1
+
+
+async def test_coaching_uses_gemini(factory, monkeypatch):
+    from app.services import vision_service
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", ' "realkey" ')
+    monkeypatch.setattr(settings, "ALLOWED_TELEGRAM_CHAT_IDS", "")
+    seen = {}
+
+    async def fake_generate(parts, json_mode=False, parser=None, timeout=30):
+        seen["prompt"] = parts[0]["text"]
+        return "Try sliced fish soup tonight."
+
+    monkeypatch.setattr(vision_service, "gemini_generate", fake_generate)
+    bot = FakeBot(factory)
+    await bot.handle_update(upd("How am I doing today?"))
+    assert bot.messages[-1] == "Try sliced fish soup tonight."
+    assert "66.0kg" in seen["prompt"] and "How am I doing today?" in seen["prompt"]
+
+
 async def test_bot_rejects_unauthorised(factory, monkeypatch):
     monkeypatch.setattr(settings, "ALLOWED_TELEGRAM_CHAT_IDS", "1,2")
     bot = FakeBot(factory)

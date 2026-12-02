@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import re
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
@@ -8,20 +9,50 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
-from app.db.models import DailySummary, User, WeightLog
+from app.db.models import DailySummary, MealLog, User, WeightLog
 from app.services.chart_service import generate_weight_trend_chart
-from app.services.coach_service import generate_daily_summary
+from app.services.coach_service import answer_coaching_question, generate_daily_summary
 from app.services.health_ingest_service import get_or_create_default_user, log_user_weight
 from app.services.nutrition_math import (
     calculate_daily_targets,
     calculate_moving_average,
     resolve_user_local_date,
 )
-from app.services.vision_service import analyze_meal_photo, log_meal_from_analysis
+from app.services.vision_service import (
+    analyze_meal_photo,
+    analyze_meal_text,
+    log_meal_from_analysis,
+)
 
 logger = logging.getLogger(__name__)
 
 API = "https://api.telegram.org"
+
+HELP_TEXT = ("Send a meal photo, tell me what you ate (e.g. \"I ate chicken rice\"), or ask me "
+             "anything. Commands: /start, /weight [kg], /meals, /undo, /timezone, /summary, "
+             "/trends.")
+
+WEIGHT_QUERY_PHRASES = ("my current weight", "what is my weight", "what's my weight",
+                        "how much do i weigh", "weight status", "my weight progress",
+                        "show my weight", "tell me my weight")
+WEIGHT_LOG_RE = re.compile(r"(?:my weight is|weigh|logged?)\s*(\d{2,3}(?:\.\d+)?)\s*kg",
+                           re.IGNORECASE)
+MEAL_PREFIXES = ("logged meal:", "breakfast:", "lunch:", "dinner:", "snack:")
+MEAL_PHRASES = ("i ate ", "i had ", "just ate ", "logged meal:", "breakfast:", "lunch:",
+                "dinner:", "snack:")
+
+
+def _meal_text(text: str) -> str | None:
+    """Return the meal description if text expresses a meal-logging intent."""
+    low = text.lower().strip()
+    if "?" in low:
+        return None
+    for p in MEAL_PHRASES:
+        idx = low.find(p)
+        if idx != -1:
+            desc = text.strip()[idx + len(p):].strip(" .!:")
+            return desc or None
+    return None
 
 
 def is_placeholder_token(token: str) -> bool:
@@ -105,8 +136,11 @@ class TelegramBot:
     # ---- handlers --------------------------------------------------------------
     @staticmethod
     def format_summary(s: DailySummary) -> str:
-        return (f"Daily summary\n{s.summary_text}\n\n"
-                f"Tomorrow: {s.next_day_recommendation}")
+        return (f"📊 Daily summary ({s.local_date})\n{s.summary_text}\n\n"
+                f"💡 Tomorrow: {s.next_day_recommendation}")
+
+    async def _help(self, session, chat_id, args):
+        await self.send_message(chat_id, HELP_TEXT)
 
     async def _get_user(self, session: AsyncSession, chat_id: int) -> User:
         user = (await session.execute(
@@ -136,18 +170,21 @@ class TelegramBot:
                 await self._on_photo(session, chat_id, msg)
                 return
             text = (msg.get("text") or "").strip()
+            if not text:
+                await self.send_message(chat_id, HELP_TEXT)
+                return
             if not text.startswith("/"):
-                await self.send_message(chat_id, "Send a meal photo or use /start, /weight, "
-                                                 "/timezone, /summary, /trends.")
+                await self._on_text(session, chat_id, text)
                 return
             parts = text.split()
             cmd = parts[0].split("@")[0].lower()
             args = parts[1:]
             handler = {"/start": self._start, "/weight": self._weight,
                        "/timezone": self._timezone, "/summary": self._summary,
-                       "/trends": self._trends}.get(cmd)
+                       "/trends": self._trends, "/meals": self._meals,
+                       "/undo": self._undo, "/help": self._help}.get(cmd)
             if handler is None:
-                await self.send_message(chat_id, "Unknown command.")
+                await self.send_message(chat_id, "Unknown command. " + HELP_TEXT)
                 return
             await handler(session, chat_id, args)
 
@@ -163,13 +200,41 @@ class TelegramBot:
             f"Timezone: {user.timezone}")
 
     async def _weight(self, session, chat_id, args):
+        if not args:
+            await self._weight_status(session, chat_id)
+            return
         try:
-            kg = float(args[0])
+            kg = float(args[0].lower().removesuffix("kg"))
             if not 20 <= kg <= 400:
                 raise ValueError
-        except (IndexError, ValueError):
+        except ValueError:
             await self.send_message(chat_id, "Usage: /weight <kg>, e.g. /weight 65.3")
             return
+        await self._log_weight(session, chat_id, kg)
+
+    async def _weight_status(self, session, chat_id):
+        user = await self._get_user(session, chat_id)
+        ws = (await session.execute(select(WeightLog).where(WeightLog.user_id == user.id)
+                                    .order_by(WeightLog.logged_at_utc, WeightLog.id))
+              ).scalars().all()
+        weights = [w.weight_kg for w in ws] or [user.current_weight_kg]
+        avg = calculate_moving_average(weights)
+        delta = round(user.current_weight_kg - user.goal_weight_kg, 1)
+        goal_txt = (f"{delta:.1f}kg to go" if delta > 0 else
+                    f"goal reached ({-delta:.1f}kg below goal)")
+        lines = [f"⚖️ Weight status for {user.name}",
+                 f"Current: {user.current_weight_kg:.1f}kg",
+                 f"Start: {user.start_weight_kg:.1f}kg",
+                 f"Goal: {user.goal_weight_kg:.1f}kg ({goal_txt})",
+                 f"7-day moving average: {avg}kg"]
+        if ws:
+            lines.append("Recent entries:")
+            lines += [f"{w.local_date.isoformat()}: {w.weight_kg:.1f}kg" for w in ws[-5:][::-1]]
+        else:
+            lines.append("No weigh-ins logged yet. Use /weight <kg> to log one.")
+        await self.send_message(chat_id, "\n".join(lines))
+
+    async def _log_weight(self, session, chat_id, kg: float):
         user = await self._get_user(session, chat_id)
         await log_user_weight(session, user.id, kg, source="telegram")
         ws = (await session.execute(select(WeightLog).where(WeightLog.user_id == user.id)
@@ -210,11 +275,83 @@ class TelegramBot:
                                           [w.weight_kg for w in ws], user.goal_weight_kg)
         await self.send_photo(chat_id, png, "Weight trend")
 
+    async def _today_meals(self, session, user: User) -> list[MealLog]:
+        today = resolve_user_local_date(datetime.now(timezone.utc), user.timezone)
+        return list((await session.execute(select(MealLog).where(
+            MealLog.user_id == user.id, MealLog.local_date == today)
+            .order_by(MealLog.logged_at_utc, MealLog.id))).scalars().all())
+
+    async def _meals(self, session, chat_id, args):
+        user = await self._get_user(session, chat_id)
+        meals = await self._today_meals(session, user)
+        if not meals:
+            await self.send_message(chat_id, "No meals logged today yet. Send a meal photo or "
+                                             "tell me what you ate!")
+            return
+        s = await generate_daily_summary(session, user, meals[0].local_date)
+        cal_target, _ = _targets(user, s.recorded_weight_kg, s.active_calories_burned or 250.0)
+        total = sum(m.calories for m in meals)
+        lines = [f"🍽 Meals today ({meals[0].local_date})"]
+        for i, m in enumerate(meals, 1):
+            lines.append(f"{i}. {m.description} ({m.meal_type}) — {m.calories} kcal | "
+                         f"P {m.protein_g}g | C {m.carbs_g}g | F {m.fat_g}g")
+        lines.append(f"Total: {total} / {cal_target} kcal (remaining {cal_target - total} kcal)")
+        await self.send_message(chat_id, "\n".join(lines))
+
+    async def _undo(self, session, chat_id, args):
+        user = await self._get_user(session, chat_id)
+        today = resolve_user_local_date(datetime.now(timezone.utc), user.timezone)
+        meal = (await session.execute(select(MealLog).where(
+            MealLog.user_id == user.id, MealLog.local_date == today)
+            .order_by(MealLog.logged_at_utc.desc(), MealLog.id.desc()))).scalars().first()
+        if meal is None:
+            await self.send_message(chat_id, "No meals logged today to undo.")
+            return
+        desc, kcal = meal.description, meal.calories
+        await session.delete(meal)
+        await session.commit()
+        s = await generate_daily_summary(session, user, today)
+        cal_target, _ = _targets(user, s.recorded_weight_kg, s.active_calories_burned or 250.0)
+        remaining = cal_target - s.total_calories_in
+        await self.send_message(chat_id, f"Removed last meal: {desc} ({kcal} kcal). "
+                                         f"Remaining today: {remaining} kcal.")
+
+    async def _on_text(self, session, chat_id, text: str):
+        low = text.lower()
+        m = WEIGHT_LOG_RE.search(text)
+        if m:
+            kg = float(m.group(1))
+            if 20 <= kg <= 400:
+                await self._log_weight(session, chat_id, kg)
+                return
+        if any(p in low for p in WEIGHT_QUERY_PHRASES):
+            await self._weight_status(session, chat_id)
+            return
+        desc = _meal_text(text)
+        if desc:
+            user = await self._get_user(session, chat_id)
+            analysis = await analyze_meal_text(desc, user.timezone)
+            prefix = low.strip().split(":", 1)[0]
+            if low.strip().startswith(MEAL_PREFIXES) and prefix in {"breakfast", "lunch",
+                                                                    "dinner", "snack"}:
+                analysis = analysis.model_copy(update={"meal_type": prefix})
+            await self._log_and_reply(session, chat_id, user, analysis)
+            return
+        user = await self._get_user(session, chat_id)
+        if low.strip() in {"help", "hi", "hello", "hey"}:
+            await self.send_message(chat_id, f"Hi {user.name}! 👋 {HELP_TEXT}")
+            return
+        reply = await answer_coaching_question(session, user, text)
+        await self.send_message(chat_id, reply)
+
     async def _on_photo(self, session, chat_id, msg):
         user = await self._get_user(session, chat_id)
         file_id = msg["photo"][-1]["file_id"]
         image = await self.download_photo(file_id)
         analysis = await analyze_meal_photo(image, msg.get("caption"), user.timezone)
+        await self._log_and_reply(session, chat_id, user, analysis)
+
+    async def _log_and_reply(self, session, chat_id, user, analysis):
         meal = await log_meal_from_analysis(session, user, analysis)
         s = await generate_daily_summary(session, user, meal.local_date)
         cal_target, _ = _targets(user, s.recorded_weight_kg, s.active_calories_burned or 250.0)

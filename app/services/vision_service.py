@@ -14,7 +14,45 @@ from app.services.nutrition_math import resolve_user_local_date
 
 logger = logging.getLogger(__name__)
 
-GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
+GEMINI_MODELS = ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash"]
+GEMINI_URL_TEMPLATE = ("https://generativelanguage.googleapis.com/v1beta/models/"
+                       "{model}:generateContent")
+GEMINI_URL = GEMINI_URL_TEMPLATE.format(model=GEMINI_MODELS[0])
+
+
+def gemini_api_key() -> str:
+    """Return the configured Gemini key with surrounding whitespace/quotes stripped."""
+    return (settings.GEMINI_API_KEY or "").strip().strip('"').strip("'").strip()
+
+
+def _extract_text(data: dict) -> str:
+    return data["candidates"][0]["content"]["parts"][0]["text"]
+
+
+async def gemini_generate(parts: list[dict], json_mode: bool = False, parser=None,
+                          timeout: float = 30):
+    """Try each Gemini model in order; return parser(response_json) from the first success.
+
+    Raises the last exception if every model fails.
+    """
+    key = gemini_api_key()
+    body: dict = {"contents": [{"parts": parts}]}
+    if json_mode:
+        body["generationConfig"] = {"responseMimeType": "application/json"}
+    parse = parser or _extract_text
+    last_exc: Exception = RuntimeError("no Gemini models configured")
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        for model in GEMINI_MODELS:
+            try:
+                resp = await client.post(GEMINI_URL_TEMPLATE.format(model=model), json=body,
+                                         headers={"x-goog-api-key": key})
+                resp.raise_for_status()
+                return parse(resp.json())
+            except Exception as exc:
+                logger.warning("Gemini model %s failed (%s); trying next", model,
+                               type(exc).__name__)
+                last_exc = exc
+    raise last_exc
 
 PROMPT = (
     "You are a nutritionist for a Singapore-based user. Analyse the meal photo (Asian hawker "
@@ -22,6 +60,14 @@ PROMPT = (
     "Western meals). Estimate portion sizes realistically. Respond ONLY with JSON having keys: "
     "description (str), meal_type (breakfast|lunch|dinner|snack), calories (int), protein_g, "
     "carbs_g, fat_g (numbers), confidence_score (0-1), ai_feedback (short coaching tip)."
+)
+
+TEXT_PROMPT = (
+    "You are a nutritionist for a Singapore-based user. Estimate the nutrition of the meal the "
+    "user describes (Asian hawker food or Western meals), with realistic portion sizes. Respond "
+    "ONLY with JSON having keys: description (str), meal_type (breakfast|lunch|dinner|snack), "
+    "calories (int), protein_g, carbs_g, fat_g (numbers), confidence_score (0-1), ai_feedback "
+    "(short coaching tip). Meal description: "
 )
 
 # keyword -> (name, kcal, protein, carbs, fat)
@@ -78,7 +124,7 @@ def _fallback_analysis(caption: str | None, user_timezone: str) -> VisionMealAna
 
 
 def _parse_response(data: dict) -> VisionMealAnalysis:
-    text = data["candidates"][0]["content"]["parts"][0]["text"]
+    text = _extract_text(data)
     text = re.sub(r"^```(?:json)?|```$", "", text.strip(), flags=re.M).strip()
     raw = json.loads(text)
     mt = str(raw.get("meal_type", "snack")).lower()
@@ -96,26 +142,31 @@ def _parse_response(data: dict) -> VisionMealAnalysis:
 
 async def analyze_meal_photo(image_bytes: bytes, caption: str | None = None,
                              user_timezone: str = "Asia/Singapore") -> VisionMealAnalysis:
-    if _is_placeholder(settings.GEMINI_API_KEY):
+    if _is_placeholder(gemini_api_key()):
         return _fallback_analysis(caption, user_timezone)
     prompt = PROMPT + (f" User caption: {caption}" if caption else "")
-    body = {
-        "contents": [{"parts": [
-            {"text": prompt},
-            {"inline_data": {"mime_type": "image/jpeg",
-                             "data": base64.b64encode(image_bytes).decode()}},
-        ]}],
-        "generationConfig": {"responseMimeType": "application/json"},
-    }
+    parts = [
+        {"text": prompt},
+        {"inline_data": {"mime_type": "image/jpeg",
+                         "data": base64.b64encode(image_bytes).decode()}},
+    ]
     try:
-        async with httpx.AsyncClient(timeout=30) as client:
-            resp = await client.post(GEMINI_URL, json=body,
-                                     headers={"x-goog-api-key": settings.GEMINI_API_KEY})
-            resp.raise_for_status()
-            return _parse_response(resp.json())
-    except Exception as exc:  # offline / API / parse failure
+        return await gemini_generate(parts, json_mode=True, parser=_parse_response)
+    except Exception as exc:  # offline / API / parse failure on all models
         logger.warning("Gemini vision failed (%s); using fallback", type(exc).__name__)
         return _fallback_analysis(caption, user_timezone)
+
+
+async def analyze_meal_text(description: str,
+                            user_timezone: str = "Asia/Singapore") -> VisionMealAnalysis:
+    if _is_placeholder(gemini_api_key()):
+        return _fallback_analysis(description, user_timezone)
+    try:
+        return await gemini_generate([{"text": TEXT_PROMPT + description}], json_mode=True,
+                                     parser=_parse_response)
+    except Exception as exc:
+        logger.warning("Gemini text analysis failed (%s); using fallback", type(exc).__name__)
+        return _fallback_analysis(description, user_timezone)
 
 
 async def log_meal_from_analysis(session: AsyncSession, user: User, analysis: VisionMealAnalysis,

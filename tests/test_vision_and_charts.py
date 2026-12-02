@@ -84,6 +84,57 @@ async def test_gemini_parse_and_failure(monkeypatch):
     assert a.description == "Pizza slices"
 
 
+async def test_gemini_model_cascade(monkeypatch):
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", '  "realkey"  ')
+    ok = {"candidates": [{"content": {"parts": [{"text":
+        '{"description":"Kopi and eggs","meal_type":"breakfast","calories":320,"protein_g":14,'
+        '"carbs_g":20,"fat_g":18,"confidence_score":0.7,"ai_feedback":"nice"}'}]}}]}
+    calls = []
+
+    class Resp:
+        def __init__(self, url):
+            self.url = url
+            self.status = 404 if "gemini-2.5-flash" in url else 200
+
+        def raise_for_status(self):
+            if self.status >= 400:
+                req = httpx.Request("POST", self.url)
+                raise httpx.HTTPStatusError("nf", request=req,
+                                            response=httpx.Response(404, request=req))
+
+        def json(self):
+            return ok
+
+    class Client:
+        def __init__(self, *a, **k): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): return False
+
+        async def post(self, url, json=None, headers=None):
+            calls.append((url, headers["x-goog-api-key"]))
+            return Resp(url)
+
+    monkeypatch.setattr(vision_service.httpx, "AsyncClient", Client)
+    a = await analyze_meal_photo(b"img")
+    assert a.description == "Kopi and eggs" and a.calories == 320
+    assert "gemini-2.5-flash" in calls[0][0] and "gemini-2.0-flash" in calls[1][0]
+    assert len(calls) == 2 and calls[0][1] == "realkey"
+
+    calls.clear()
+    t = await vision_service.analyze_meal_text("2 boiled eggs and kopi")
+    assert t.calories == 320 and len(calls) == 2
+
+    class AllFail(Client):
+        async def post(self, url, json=None, headers=None):
+            calls.append((url, None))
+            raise httpx.ConnectError("down")
+
+    calls.clear()
+    monkeypatch.setattr(vision_service.httpx, "AsyncClient", AllFail)
+    f = await vision_service.analyze_meal_text("chicken rice")
+    assert f.calories == 600 and len(calls) == 3
+
+
 async def test_log_and_summary_upsert(factory):
     async with factory() as s:
         user = await get_or_create_default_user(s)
