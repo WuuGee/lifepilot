@@ -14,50 +14,39 @@ from app.services.nutrition_math import resolve_user_local_date
 
 logger = logging.getLogger(__name__)
 
-GEMINI_MODELS = ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash"]
-GEMINI_URL_TEMPLATE = ("https://generativelanguage.googleapis.com/v1beta/models/"
-                       "{model}:generateContent")
+# Prioritized for the user's active Google AI Studio Free Tier rate-limit table:
+# - Gemini 3.1 / 3.5 Flash Lite (15 RPM, 500 RPD)
+# - Gemini 2.5 Flash Lite (10 RPM, 20 RPD)
+# - Gemini 3 / 3.6 / 3.8 Flash (5 RPM, 20 RPD)
+GEMINI_MODELS = [
+    "gemini-2.5-flash",
+    "gemini-2.0-flash",
+    "gemini-2.5-flash-lite",
+    "gemini-3.1-flash-lite-preview",
+    "gemini-3.1-flash-lite",
+    "gemini-3.5-flash-lite-preview",
+    "gemini-3.5-flash-lite",
+    "gemini-3-flash-preview",
+    "gemini-3.0-flash",
+    "gemini-3.6-flash",
+    "gemini-3.8-flash",
+    "gemma-4-31b-it",
+    "gemma-4-26b-it",
+]
+
+MODELS_LIST_URL = "https://generativelanguage.googleapis.com/v1beta/models"
+GEMINI_URL_TEMPLATE = (
+    "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+)
 GEMINI_URL = GEMINI_URL_TEMPLATE.format(model=GEMINI_MODELS[0])
 
-
-def gemini_api_key() -> str:
-    """Return the configured Gemini key with surrounding whitespace/quotes stripped."""
-    return (settings.GEMINI_API_KEY or "").strip().strip('"').strip("'").strip()
-
-
-def _extract_text(data: dict) -> str:
-    return data["candidates"][0]["content"]["parts"][0]["text"]
-
-
-async def gemini_generate(parts: list[dict], json_mode: bool = False, parser=None,
-                          timeout: float = 30):
-    """Try each Gemini model in order; return parser(response_json) from the first success.
-
-    Raises the last exception if every model fails.
-    """
-    key = gemini_api_key()
-    body: dict = {"contents": [{"parts": parts}]}
-    if json_mode:
-        body["generationConfig"] = {"responseMimeType": "application/json"}
-    parse = parser or _extract_text
-    last_exc: Exception = RuntimeError("no Gemini models configured")
-    async with httpx.AsyncClient(timeout=timeout) as client:
-        for model in GEMINI_MODELS:
-            try:
-                resp = await client.post(GEMINI_URL_TEMPLATE.format(model=model), json=body,
-                                         headers={"x-goog-api-key": key})
-                resp.raise_for_status()
-                return parse(resp.json())
-            except Exception as exc:
-                logger.warning("Gemini model %s failed (%s); trying next", model,
-                               type(exc).__name__)
-                last_exc = exc
-    raise last_exc
+_discovered_models: list[str] | None = None
 
 PROMPT = (
     "You are a nutritionist for a Singapore-based user. Analyse the meal photo (Asian hawker "
-    "food such as chicken rice, laksa, char kway teow, nasi lemak, roti prata, as well as "
-    "Western meals). Estimate portion sizes realistically. Respond ONLY with JSON having keys: "
+    "food such as chicken rice, laksa, char kway teow, nasi lemak, roti prata, kaya toast, "
+    "yong tau foo, sliced fish soup, as well as Western meals). Estimate portion sizes "
+    "realistically. Respond ONLY with valid JSON having keys: "
     "description (str), meal_type (breakfast|lunch|dinner|snack), calories (int), protein_g, "
     "carbs_g, fat_g (numbers), confidence_score (0-1), ai_feedback (short coaching tip)."
 )
@@ -65,7 +54,7 @@ PROMPT = (
 TEXT_PROMPT = (
     "You are a nutritionist for a Singapore-based user. Estimate the nutrition of the meal the "
     "user describes (Asian hawker food or Western meals), with realistic portion sizes. Respond "
-    "ONLY with JSON having keys: description (str), meal_type (breakfast|lunch|dinner|snack), "
+    "ONLY with valid JSON having keys: description (str), meal_type (breakfast|lunch|dinner|snack), "
     "calories (int), protein_g, carbs_g, fat_g (numbers), confidence_score (0-1), ai_feedback "
     "(short coaching tip). Meal description: "
 )
@@ -77,6 +66,9 @@ _FOODS = {
     "nasi lemak": ("Nasi lemak", 640, 20, 80, 27),
     "kway teow": ("Char kway teow", 740, 20, 90, 32),
     "prata": ("Roti prata", 300, 6, 40, 13),
+    "kaya toast": ("Kaya toast set with soft-boiled eggs", 420, 16, 52, 16),
+    "fish soup": ("Sliced fish soup with rice", 450, 32, 58, 8),
+    "yong tau foo": ("Yong tau foo soup", 420, 24, 50, 12),
     "salad": ("Salad", 250, 10, 18, 15),
     "burger": ("Burger", 650, 30, 50, 33),
     "pizza": ("Pizza slices", 600, 24, 70, 24),
@@ -85,9 +77,104 @@ _FOODS = {
 }
 
 
+def gemini_api_key() -> str:
+    """Return the configured Gemini key with surrounding whitespace/quotes stripped."""
+    return (settings.GEMINI_API_KEY or "").strip().strip('"').strip("'").strip()
+
+
 def _is_placeholder(key: str) -> bool:
     k = (key or "").strip().lower()
-    return not k or k.startswith("your") or "placeholder" in k or k in {"changeme", "xxx"}
+    return not k or k.startswith("your") or "placeholder" in k or "paste" in k or k in {"changeme", "xxx"}
+
+
+def _extract_text(data: dict) -> str:
+    return data["candidates"][0]["content"]["parts"][0]["text"]
+
+
+async def _discover_available_models(client: httpx.AsyncClient, key: str) -> list[str]:
+    """Query /v1beta/models to find exact Flash/Lite model names enabled on this API key."""
+    global _discovered_models
+    if _discovered_models:
+        return _discovered_models
+    try:
+        r = await client.get(MODELS_LIST_URL, headers={"x-goog-api-key": key})
+        if r.status_code != 200:
+            return []
+        raw_models = r.json().get("models", [])
+        usable = []
+        for m in raw_models:
+            methods = m.get("supportedGenerationMethods", [])
+            name = m.get("name", "").removeprefix("models/")
+            low = name.lower()
+            if "generateContent" not in methods:
+                continue
+            if any(skip in low for skip in ("tts", "embedding", "transcribe", "robotics", "lyria", "imagen", "veo", "computer-use")):
+                continue
+            if "gemini" in low or "gemma" in low:
+                usable.append(name)
+
+        def _priority(n: str) -> tuple[int, str]:
+            ln = n.lower()
+            if "flash-lite" in ln and ("3.1" in ln or "3.5" in ln):
+                return (0, n)
+            if "flash-lite" in ln and "2.5" in ln:
+                return (1, n)
+            if "flash-lite" in ln:
+                return (2, n)
+            if "flash" in ln and "image" not in ln:
+                return (3, n)
+            if "gemini" in ln:
+                return (4, n)
+            return (5, n)
+
+        usable.sort(key=_priority)
+        if usable:
+            _discovered_models = usable
+            logger.info("Discovered usable Gemini models: %s", usable[:6])
+        return usable
+    except Exception as exc:
+        logger.warning("Model discovery failed: %s", type(exc).__name__)
+        return []
+
+
+async def gemini_generate(parts: list[dict], json_mode: bool = False, parser=None,
+                          timeout: float = 30):
+    """Try candidate Gemini models in order, plus auto-discovered models if static names fail."""
+    key = gemini_api_key()
+    parse = parser or _extract_text
+    last_exc: Exception = RuntimeError("no Gemini models configured")
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        candidates = list(GEMINI_MODELS)
+        tried: set[str] = set()
+        for pass_idx in range(2):
+            for model in candidates:
+                if model in tried:
+                    continue
+                tried.add(model)
+                body: dict = {"contents": [{"parts": parts}]}
+                if json_mode and "gemma" not in model.lower():
+                    body["generationConfig"] = {"responseMimeType": "application/json"}
+                try:
+                    resp = await client.post(
+                        GEMINI_URL_TEMPLATE.format(model=model),
+                        json=body,
+                        headers={"x-goog-api-key": key},
+                    )
+                    resp.raise_for_status()
+                    return parse(resp.json())
+                except Exception as exc:
+                    logger.warning(
+                        "Gemini model %s failed (%s); trying next",
+                        model,
+                        type(exc).__name__,
+                    )
+                    last_exc = exc
+            if pass_idx == 0:
+                discovered = await _discover_available_models(client, key)
+                candidates = [m for m in discovered if m not in tried]
+                if not candidates:
+                    break
+    raise last_exc
 
 
 def _meal_type_for(hour: int) -> str:
@@ -126,6 +213,9 @@ def _fallback_analysis(caption: str | None, user_timezone: str) -> VisionMealAna
 def _parse_response(data: dict) -> VisionMealAnalysis:
     text = _extract_text(data)
     text = re.sub(r"^```(?:json)?|```$", "", text.strip(), flags=re.M).strip()
+    m = re.search(r"\{.*\}", text, flags=re.S)
+    if m:
+        text = m.group(0)
     raw = json.loads(text)
     mt = str(raw.get("meal_type", "snack")).lower()
     if mt not in {"breakfast", "lunch", "dinner", "snack"}:
