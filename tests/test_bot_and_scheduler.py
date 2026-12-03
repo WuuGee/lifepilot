@@ -170,6 +170,22 @@ async def test_coaching_uses_gemini(factory, monkeypatch):
     assert "66.0kg" in seen["prompt"] and "How am I doing today?" in seen["prompt"]
 
 
+async def test_ai_status_command(factory, monkeypatch):
+    from app.services import vision_service
+    monkeypatch.setattr(settings, "ALLOWED_TELEGRAM_CHAT_IDS", "")
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "")
+    bot = FakeBot(factory)
+    await bot.handle_update(upd("/ai_status"))
+    assert "Key status: MISSING / PLACEHOLDER" in bot.messages[-1]
+
+    async def fake_diag():
+        return "Key status: Configured\nWorking model: gemma-3-27b-it"
+
+    monkeypatch.setattr(vision_service, "diagnose_gemini_connection", fake_diag)
+    await bot.handle_update(upd("/debug_ai"))
+    assert "Working model: gemma-3-27b-it" in bot.messages[-1]
+
+
 async def test_bot_rejects_unauthorised(factory, monkeypatch):
     monkeypatch.setattr(settings, "ALLOWED_TELEGRAM_CHAT_IDS", "1,2")
     bot = FakeBot(factory)

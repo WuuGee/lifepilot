@@ -27,7 +27,18 @@ from app.services.chart_service import generate_weight_trend_chart
 from app.services.coach_service import generate_daily_summary
 from app.services.vision_service import analyze_meal_photo, log_meal_from_analysis
 
+from app.services import vision_service
+
 router = APIRouter(prefix="/api/v1")
+
+
+@router.get("/ai-status")
+async def ai_status():
+    """Live Gemini/Gemma connectivity diagnostics (no secrets exposed)."""
+    report = await vision_service.diagnose_gemini_connection()
+    return {"report": report,
+            "last_working_model": vision_service._last_working_model,
+            "last_error": vision_service._last_gemini_error}
 
 
 async def _weights(session: AsyncSession, user_id: int) -> list[WeightLog]:

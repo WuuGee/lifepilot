@@ -21,18 +21,21 @@ logger = logging.getLogger(__name__)
 GEMINI_MODELS = [
     "gemini-2.5-flash",
     "gemini-2.0-flash",
-    "gemini-2.5-flash-lite",
     "gemini-3.1-flash-lite-preview",
-    "gemini-3.1-flash-lite",
     "gemini-3.5-flash-lite-preview",
-    "gemini-3.5-flash-lite",
+    "gemini-2.5-flash-lite",
     "gemini-3-flash-preview",
-    "gemini-3.0-flash",
-    "gemini-3.6-flash",
-    "gemini-3.8-flash",
+    "gemma-3-27b-it",
     "gemma-4-31b-it",
     "gemma-4-26b-it",
+    "gemini-1.5-flash",
 ]
+
+# Stop cascading once the network itself looks down (connection errors on consecutive models).
+MAX_CONSECUTIVE_TRANSPORT_ERRORS = 3
+
+_last_gemini_error: str = ""
+_last_working_model: str | None = None
 
 MODELS_LIST_URL = "https://generativelanguage.googleapis.com/v1beta/models"
 GEMINI_URL_TEMPLATE = (
@@ -137,12 +140,69 @@ async def _discover_available_models(client: httpx.AsyncClient, key: str) -> lis
         return []
 
 
+def detect_image_mime(image_bytes: bytes) -> str:
+    """Detect the image MIME type from magic bytes (PNG / WebP / default JPEG)."""
+    b = image_bytes or b""
+    if b.startswith(b"\x89PNG"):
+        return "image/png"
+    if len(b) >= 12 and b[:4] == b"RIFF" and b[8:12] == b"WEBP":
+        return "image/webp"
+    return "image/jpeg"
+
+
+def _resp_status(resp) -> int | None:
+    status = getattr(resp, "status_code", getattr(resp, "status", None))
+    return status if isinstance(status, int) else None
+
+
+def _short_resp_message(resp) -> str:
+    """Best-effort short error message from a Gemini error response (never raises)."""
+    try:
+        data = resp.json()
+        msg = (data.get("error") or {}).get("message", "") if isinstance(data, dict) else ""
+    except Exception:
+        msg = ""
+    if not msg:
+        try:
+            msg = str(getattr(resp, "text", "") or "")
+        except Exception:
+            msg = ""
+    msg = " ".join(msg.split())
+    return msg[:80]
+
+
+def _describe_error(exc: Exception, resp=None) -> str:
+    if isinstance(exc, httpx.HTTPStatusError):
+        status = exc.response.status_code if exc.response is not None else None
+        if resp is not None and _resp_status(resp) is not None:
+            status = _resp_status(resp)
+        msg = _short_resp_message(resp) if resp is not None else ""
+        return f"HTTP {status}" + (f" ({msg})" if msg else "")
+    return type(exc).__name__
+
+
+async def _post_model(client, model: str, body: dict, key: str):
+    return await client.post(
+        GEMINI_URL_TEMPLATE.format(model=model),
+        json=body,
+        headers={"x-goog-api-key": key},
+    )
+
+
 async def gemini_generate(parts: list[dict], json_mode: bool = False, parser=None,
                           timeout: float = 30):
-    """Try candidate Gemini models in order, plus auto-discovered models if static names fail."""
+    """Try candidate Gemini models in order, plus auto-discovered models if static names fail.
+
+    When json_mode is on and a model replies HTTP 400 (e.g. Gemma / some Flash-Lite previews
+    reject responseMimeType), the same model is retried once without generationConfig.
+    """
+    global _last_gemini_error, _last_working_model
     key = gemini_api_key()
     parse = parser or _extract_text
     last_exc: Exception = RuntimeError("no Gemini models configured")
+    errors: list[str] = []
+    transport_errors = 0
+    aborted = False
     async with httpx.AsyncClient(timeout=timeout) as client:
         candidates = list(GEMINI_MODELS)
         tried: set[str] = set()
@@ -154,27 +214,83 @@ async def gemini_generate(parts: list[dict], json_mode: bool = False, parser=Non
                 body: dict = {"contents": [{"parts": parts}]}
                 if json_mode and "gemma" not in model.lower():
                     body["generationConfig"] = {"responseMimeType": "application/json"}
+                resp = None
                 try:
-                    resp = await client.post(
-                        GEMINI_URL_TEMPLATE.format(model=model),
-                        json=body,
-                        headers={"x-goog-api-key": key},
-                    )
+                    resp = await _post_model(client, model, body, key)
+                    transport_errors = 0
+                    if _resp_status(resp) == 400 and "generationConfig" in body:
+                        logger.info("Model %s rejected generationConfig (400); retrying plain",
+                                    model)
+                        plain = {"contents": body["contents"]}
+                        resp = await _post_model(client, model, plain, key)
                     resp.raise_for_status()
-                    return parse(resp.json())
+                    result = parse(resp.json())
+                    _last_working_model = model
+                    _last_gemini_error = "; ".join(errors)
+                    return result
                 except Exception as exc:
-                    logger.warning(
-                        "Gemini model %s failed (%s); trying next",
-                        model,
-                        type(exc).__name__,
-                    )
+                    if isinstance(exc, httpx.TransportError):
+                        transport_errors += 1
+                    desc = _describe_error(exc, resp)
+                    errors.append(f"{model}: {desc}")
+                    logger.warning("Gemini model %s failed (%s); trying next", model, desc)
                     last_exc = exc
+                    if transport_errors >= MAX_CONSECUTIVE_TRANSPORT_ERRORS:
+                        aborted = True
+                        break
+            if aborted:
+                break
             if pass_idx == 0:
                 discovered = await _discover_available_models(client, key)
                 candidates = [m for m in discovered if m not in tried]
                 if not candidates:
                     break
+    _last_gemini_error = "; ".join(errors) or type(last_exc).__name__
     raise last_exc
+
+
+def _mask_key(key: str) -> str:
+    if len(key) <= 8:
+        return f"{key[:2]}...(len={len(key)})"
+    return f"{key[:4]}...{key[-4:]}, len={len(key)}"
+
+
+async def diagnose_gemini_connection() -> str:
+    """Human-readable multi-line diagnostic report on the Gemini/Gemma connection."""
+    key = gemini_api_key()
+    lines = ["🔎 AI diagnostics"]
+    if _is_placeholder(key):
+        lines.append("Key status: MISSING / PLACEHOLDER")
+        lines.append("Set GEMINI_API_KEY in your environment (Render dashboard) and redeploy.")
+        return "\n".join(lines)
+    lines.append(f"Key status: Configured ({_mask_key(key)})")
+
+    try:
+        async with httpx.AsyncClient(timeout=15) as client:
+            r = await client.get(MODELS_LIST_URL, headers={"x-goog-api-key": key})
+            status = _resp_status(r)
+            if status != 200:
+                lines.append(f"Model list: HTTP {status} ({_short_resp_message(r)})")
+            else:
+                names = [
+                    m.get("name", "").removeprefix("models/")
+                    for m in r.json().get("models", [])
+                    if "generateContent" in m.get("supportedGenerationMethods", [])
+                ]
+                lines.append(f"Model list: {len(names)} generateContent models")
+                for n in names[:8]:
+                    lines.append(f"  • {n}")
+    except Exception as exc:
+        lines.append(f"Model list: failed ({type(exc).__name__})")
+
+    try:
+        await gemini_generate([{"text": "Reply with OK"}], timeout=15)
+        lines.append(f"Working model: {_last_working_model}")
+        if _last_gemini_error:
+            lines.append(f"Earlier failures: {_last_gemini_error[:300]}")
+    except Exception:
+        lines.append(f"All models failed: {_last_gemini_error[:500]}")
+    return "\n".join(lines)
 
 
 def _meal_type_for(hour: int) -> str:
@@ -187,8 +303,10 @@ def _meal_type_for(hour: int) -> str:
     return "snack"
 
 
-def _fallback_analysis(caption: str | None, user_timezone: str) -> VisionMealAnalysis:
+def _fallback_analysis(caption: str | None, user_timezone: str,
+                       error_hint: str | None = None) -> VisionMealAnalysis:
     from zoneinfo import ZoneInfo
+    diag = f" [Diag: {error_hint[:120]}]" if error_hint else ""
     try:
         hour = datetime.now(ZoneInfo(user_timezone)).hour
     except Exception:
@@ -199,7 +317,7 @@ def _fallback_analysis(caption: str | None, user_timezone: str) -> VisionMealAna
             return VisionMealAnalysis(
                 description=name, meal_type=_meal_type_for(hour), calories=kcal, protein_g=p,
                 carbs_g=c, fat_g=f, confidence_score=0.4,
-                ai_feedback="Estimated from caption (offline mode); verify portion size.")
+                ai_feedback="Estimated from caption (offline mode); verify portion size." + diag)
     m = re.search(r"(\d{2,4})\s*(?:kcal|cal)", text)
     kcal = int(m.group(1)) if m else 500
     return VisionMealAnalysis(
@@ -207,7 +325,7 @@ def _fallback_analysis(caption: str | None, user_timezone: str) -> VisionMealAna
         meal_type=_meal_type_for(hour), calories=kcal, protein_g=round(kcal * 0.2 / 4, 1),
         carbs_g=round(kcal * 0.5 / 4, 1), fat_g=round(kcal * 0.3 / 9, 1),
         confidence_score=0.3,
-        ai_feedback="Generic estimate (offline mode); add a caption for better accuracy.")
+        ai_feedback="Generic estimate (offline mode); add a caption for better accuracy." + diag)
 
 
 def _parse_response(data: dict) -> VisionMealAnalysis:
@@ -237,26 +355,33 @@ async def analyze_meal_photo(image_bytes: bytes, caption: str | None = None,
     prompt = PROMPT + (f" User caption: {caption}" if caption else "")
     parts = [
         {"text": prompt},
-        {"inline_data": {"mime_type": "image/jpeg",
+        {"inline_data": {"mime_type": detect_image_mime(image_bytes),
                          "data": base64.b64encode(image_bytes).decode()}},
     ]
     try:
         return await gemini_generate(parts, json_mode=True, parser=_parse_response)
     except Exception as exc:  # offline / API / parse failure on all models
-        logger.warning("Gemini vision failed (%s); using fallback", type(exc).__name__)
-        return _fallback_analysis(caption, user_timezone)
+        vision_error = _last_gemini_error or type(exc).__name__
+        logger.warning("Gemini vision failed (%s); trying caption/fallback", vision_error)
+    if caption and caption.strip():
+        # Text-only models may still work even if every model rejected inline image data.
+        return await analyze_meal_text(caption, user_timezone, _vision_error=vision_error)
+    return _fallback_analysis(caption, user_timezone, error_hint=vision_error)
 
 
-async def analyze_meal_text(description: str,
-                            user_timezone: str = "Asia/Singapore") -> VisionMealAnalysis:
+async def analyze_meal_text(description: str, user_timezone: str = "Asia/Singapore",
+                            _vision_error: str | None = None) -> VisionMealAnalysis:
     if _is_placeholder(gemini_api_key()):
         return _fallback_analysis(description, user_timezone)
     try:
         return await gemini_generate([{"text": TEXT_PROMPT + description}], json_mode=True,
                                      parser=_parse_response)
     except Exception as exc:
-        logger.warning("Gemini text analysis failed (%s); using fallback", type(exc).__name__)
-        return _fallback_analysis(description, user_timezone)
+        hint = _last_gemini_error or type(exc).__name__
+        if _vision_error and _vision_error != hint:
+            hint = f"vision: {_vision_error} | text: {hint}"
+        logger.warning("Gemini text analysis failed (%s); using fallback", hint)
+        return _fallback_analysis(description, user_timezone, error_hint=hint)
 
 
 async def log_meal_from_analysis(session: AsyncSession, user: User, analysis: VisionMealAnalysis,

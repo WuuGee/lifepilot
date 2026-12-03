@@ -30,7 +30,7 @@ API = "https://api.telegram.org"
 
 HELP_TEXT = ("Send a meal photo, tell me what you ate (e.g. \"I ate chicken rice\"), or ask me "
              "anything. Commands: /start, /weight [kg], /meals, /undo, /timezone, /summary, "
-             "/trends.")
+             "/trends, /ai_status.")
 
 WEIGHT_QUERY_PHRASES = ("my current weight", "what is my weight", "what's my weight",
                         "how much do i weigh", "weight status", "my weight progress",
@@ -142,6 +142,14 @@ class TelegramBot:
     async def _help(self, session, chat_id, args):
         await self.send_message(chat_id, HELP_TEXT)
 
+    async def _ai_status(self, session, chat_id, args):
+        from app.services import vision_service
+        try:
+            report = await vision_service.diagnose_gemini_connection()
+        except Exception as exc:  # diagnostics must never crash the bot
+            report = f"AI diagnostics failed: {type(exc).__name__}"
+        await self.send_message(chat_id, report)
+
     async def _get_user(self, session: AsyncSession, chat_id: int) -> User:
         user = (await session.execute(
             select(User).where(User.telegram_chat_id == chat_id))).scalars().first()
@@ -182,7 +190,8 @@ class TelegramBot:
             handler = {"/start": self._start, "/weight": self._weight,
                        "/timezone": self._timezone, "/summary": self._summary,
                        "/trends": self._trends, "/meals": self._meals,
-                       "/undo": self._undo, "/help": self._help}.get(cmd)
+                       "/undo": self._undo, "/help": self._help,
+                       "/ai_status": self._ai_status, "/debug_ai": self._ai_status}.get(cmd)
             if handler is None:
                 await self.send_message(chat_id, "Unknown command. " + HELP_TEXT)
                 return

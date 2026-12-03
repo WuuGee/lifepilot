@@ -135,6 +135,109 @@ async def test_gemini_model_cascade(monkeypatch):
     assert f.calories == 600 and len(calls) == 3
 
 
+def test_detect_image_mime():
+    assert vision_service.detect_image_mime(PNG + b"rest") == "image/png"
+    assert vision_service.detect_image_mime(b"\xff\xd8\xff\xe0jpeg") == "image/jpeg"
+    assert vision_service.detect_image_mime(b"RIFF\x00\x00\x00\x00WEBPVP8 ") == "image/webp"
+    assert vision_service.detect_image_mime(b"") == "image/jpeg"
+
+
+async def test_gemma_400_retry_without_generation_config(monkeypatch):
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "realkey")
+    monkeypatch.setattr(vision_service, "GEMINI_MODELS", ["gemini-3.1-flash-lite-preview"])
+    ok = {"candidates": [{"content": {"parts": [{"text":
+        '{"description":"Nasi lemak","meal_type":"lunch","calories":650,"protein_g":20,'
+        '"carbs_g":80,"fat_g":27,"confidence_score":0.6,"ai_feedback":"ok"}'}]}}]}
+    bodies = []
+
+    class Client:
+        def __init__(self, *a, **k): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): return False
+
+        async def post(self, url, json=None, headers=None):
+            bodies.append(json)
+            req = httpx.Request("POST", url)
+            if "generationConfig" in json:
+                return httpx.Response(400, request=req,
+                                      json={"error": {"message": "JSON mode not enabled"}})
+            return httpx.Response(200, request=req, json=ok)
+
+    monkeypatch.setattr(vision_service.httpx, "AsyncClient", Client)
+    a = await analyze_meal_photo(PNG + b"data")
+    assert a.calories == 650 and len(bodies) == 2
+    assert "generationConfig" in bodies[0] and "generationConfig" not in bodies[1]
+    assert bodies[0]["contents"][0]["parts"][1]["inline_data"]["mime_type"] == "image/png"
+    assert vision_service._last_working_model == "gemini-3.1-flash-lite-preview"
+
+
+async def test_fallback_diag_hint_and_caption_text_retry(monkeypatch):
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "realkey")
+    monkeypatch.setattr(vision_service, "GEMINI_MODELS", ["gemini-x"])
+    ok = {"candidates": [{"content": {"parts": [{"text":
+        '{"description":"Laksa","meal_type":"lunch","calories":590,"protein_g":22,'
+        '"carbs_g":60,"fat_g":29,"confidence_score":0.7,"ai_feedback":"ok"}'}]}}]}
+
+    class Client:
+        def __init__(self, *a, **k): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): return False
+
+        async def get(self, url, headers=None):
+            return httpx.Response(403, request=httpx.Request("GET", url))
+
+        async def post(self, url, json=None, headers=None):
+            req = httpx.Request("POST", url)
+            if "inline_data" in str(json):
+                return httpx.Response(400, request=req,
+                                      json={"error": {"message": "image not supported"}})
+            return httpx.Response(200, request=req, json=ok)
+
+    monkeypatch.setattr(vision_service, "_discovered_models", None)
+    monkeypatch.setattr(vision_service.httpx, "AsyncClient", Client)
+    a = await analyze_meal_photo(b"\xff\xd8img", "laksa")
+    assert a.calories == 590 and a.ai_feedback == "ok"
+
+    b = await analyze_meal_photo(b"\xff\xd8img", None)
+    assert "[Diag: gemini-x: HTTP 400 (image not supported)]" in b.ai_feedback
+
+
+async def test_ai_status_endpoint(client, monkeypatch):
+    r = await client.get("/api/v1/ai-status")
+    assert r.status_code == 200
+    j = r.json()
+    assert "Key status: MISSING / PLACEHOLDER" in j["report"]
+    assert "last_error" in j and "last_working_model" in j
+
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "AIzaFAKEKEY1234567890")
+    ok = {"candidates": [{"content": {"parts": [{"text": "OK"}]}}]}
+
+    class Client:
+        def __init__(self, *a, **k): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): return False
+
+        async def get(self, url, headers=None):
+            return httpx.Response(200, request=httpx.Request("GET", url), json={"models": [
+                {"name": "models/gemma-3-27b-it",
+                 "supportedGenerationMethods": ["generateContent"]}]})
+
+        async def post(self, url, json=None, headers=None):
+            req = httpx.Request("POST", url)
+            if "gemini-2.5-flash" in url:
+                return httpx.Response(429, request=req, json={"error": {"message": "quota"}})
+            return httpx.Response(200, request=req, json=ok)
+
+    monkeypatch.setattr(vision_service.httpx, "AsyncClient", Client)
+    r = await client.get("/api/v1/ai-status")
+    j = r.json()
+    assert "Configured (AIza...7890, len=21)" in j["report"]
+    assert "gemma-3-27b-it" in j["report"]
+    assert "Working model: gemini-2.0-flash" in j["report"]
+    assert j["last_working_model"] == "gemini-2.0-flash"
+    assert "gemini-2.5-flash: HTTP 429 (quota)" in j["last_error"]
+
+
 async def test_log_and_summary_upsert(factory):
     async with factory() as s:
         user = await get_or_create_default_user(s)
