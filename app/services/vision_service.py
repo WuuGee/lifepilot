@@ -19,16 +19,11 @@ logger = logging.getLogger(__name__)
 # - Gemini 2.5 Flash Lite (10 RPM, 20 RPD)
 # - Gemini 3 / 3.6 / 3.8 Flash (5 RPM, 20 RPD)
 GEMINI_MODELS = [
+    "gemini-3.1-flash-lite-preview",
+    "gemma-4-31b-it",
+    "gemini-3-flash-preview",
     "gemini-2.5-flash",
     "gemini-2.0-flash",
-    "gemini-3.1-flash-lite-preview",
-    "gemini-3.5-flash-lite-preview",
-    "gemini-2.5-flash-lite",
-    "gemini-3-flash-preview",
-    "gemma-3-27b-it",
-    "gemma-4-31b-it",
-    "gemma-4-26b-it",
-    "gemini-1.5-flash",
 ]
 
 # Stop cascading once the network itself looks down (connection errors on consecutive models).
